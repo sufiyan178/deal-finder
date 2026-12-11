@@ -1,12 +1,13 @@
 import json
 import math
 import os
+import random
 import re
 import time
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 from bs4 import BeautifulSoup
-from curl_cffi import requests
+from curl_cffi import requests as cffi_requests
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,23 +17,62 @@ from supabase import Client, create_client
 load_dotenv()
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
+PROXY_URL = os.getenv("PROXY_URL")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Deal Finder API", version="4.0")
+app = FastAPI(title="Deal Finder API", version="4.1")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://deal-finder-silk-nu.vercel.app",
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+IMPERSONATES = ["chrome124", "chrome131", "chrome", "safari17_0"]
+
+CAPTCHA_MARKERS = (
+    "validatecaptcha",
+    "type the characters you see in this image",
+    "enter the characters you see below",
+    "api-services-support@amazon.com",
 )
 
 
 class ProductRequest(BaseModel):
     url: str
     user_id: str | None = "guest"
+
+
+def _proxies() -> dict | None:
+    if not PROXY_URL:
+        return None
+    return {"http": PROXY_URL, "https": PROXY_URL}
+
+
+def _browser_headers(referer: str | None = None) -> dict:
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if referer:
+        headers["Referer"] = referer
+    return headers
+
+
+def is_amazon_captcha(html: str) -> bool:
+    lowered = html.lower()
+    return any(marker in lowered for marker in CAPTCHA_MARKERS)
 
 
 def normalize_url(url: str) -> str:
@@ -57,6 +97,15 @@ def normalize_url(url: str) -> str:
             return match.group(1)
         return clean.split("?")[0]
     return clean
+
+
+def _query_from_url_slug(url: str) -> str:
+    path = urlparse(url).path
+    path = re.split(r"/p/|/dp/|/gp/product/", path, maxsplit=1)[0]
+    cleaned = re.sub(r"[-_/]+", " ", path).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    words = [w for w in cleaned.split() if len(w) > 1]
+    return " ".join(words[:7])
 
 
 def extract_key_specs(title: str) -> dict[str, set[str]]:
@@ -189,37 +238,73 @@ def compute_deal_score(
     return round(score * 100, 2), relevance
 
 
-def _fetch_amazon_html(url: str) -> tuple[str | None, str]:
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Referer": "https://www.amazon.in/",
-        "Upgrade-Insecure-Requests": "1",
-    }
+def _fetch_html_with_session(
+    url: str,
+    warmup_url: str | None = None,
+    max_retries: int = 3,
+    check_captcha: bool = False,
+) -> tuple[str | None, str, str]:
     last_status = "unknown"
-    for attempt in range(2):
-        try:
-            resp = requests.get(
-                url,
-                headers=headers,
-                impersonate="chrome",
-                allow_redirects=True,
-                timeout=15,
-            )
-            last_status = str(resp.status_code)
-            if resp.status_code == 200:
-                lower = resp.text.lower()
-                if "enter the characters you see below" in lower or "api-services-support@amazon.com" in lower:
-                    last_status = "CAPTCHA"
-                else:
-                    return resp.text, "OK"
-        except Exception as exc:
-            last_status = str(exc)
+    final_url = url
 
-        if attempt == 0:
-            time.sleep(1.2)
+    with cffi_requests.Session(proxies=_proxies(), timeout=18) as session:
+        if warmup_url:
+            try:
+                session.get(
+                    warmup_url,
+                    headers=_browser_headers(),
+                    impersonate=random.choice(IMPERSONATES),
+                    allow_redirects=True,
+                )
+                time.sleep(random.uniform(0.4, 0.9))
+            except Exception:
+                pass
 
-    return None, f"Amazon status {last_status}"
+        for attempt in range(max_retries):
+            profile = IMPERSONATES[attempt % len(IMPERSONATES)]
+            try:
+                resp = session.get(
+                    url,
+                    headers=_browser_headers(referer=warmup_url),
+                    impersonate=profile,
+                    allow_redirects=True,
+                )
+                last_status = str(resp.status_code)
+                final_url = str(resp.url) or url
+
+                if resp.status_code == 200:
+                    html = resp.text or ""
+                    if check_captcha and is_amazon_captcha(html):
+                        last_status = "CAPTCHA"
+                        if attempt < max_retries - 1:
+                            time.sleep(random.uniform(1.5, 3.0) * (attempt + 1))
+                            continue
+                        return None, "CAPTCHA", final_url
+                    return html, "OK", final_url
+
+                if resp.status_code in (429, 503):
+                    if attempt < max_retries - 1:
+                        time.sleep(random.uniform(1.5, 3.0) * (2 ** attempt))
+                        continue
+            except Exception as exc:
+                last_status = str(exc)
+                if attempt < max_retries - 1:
+                    time.sleep(random.uniform(1.2, 2.4))
+                    continue
+
+    return None, last_status, final_url
+
+
+def _fetch_amazon_html(url: str) -> tuple[str | None, str]:
+    html, status, _ = _fetch_html_with_session(
+        url,
+        warmup_url="https://www.amazon.in/",
+        max_retries=2,
+        check_captcha=True,
+    )
+    if html:
+        return html, "OK"
+    return None, f"Amazon status {status}"
 
 
 def scrape_amazon_search(query: str, fetch_limit: int = 15) -> tuple[list[dict], str]:
@@ -340,25 +425,16 @@ def scrape_amazon_search(query: str, fetch_limit: int = 15) -> tuple[list[dict],
 
 def scrape_flipkart_search(query: str, fetch_limit: int = 15) -> tuple[list[dict], str]:
     search_url = f"https://www.flipkart.com/search?q={quote_plus(query)}&marketplace=FLIPKART"
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-IN,en;q=0.9",
-        "Referer": "https://www.flipkart.com/",
-    }
-    try:
-        resp = requests.get(
-            search_url,
-            headers=headers,
-            impersonate="chrome",
-            timeout=15,
-        )
-    except Exception as exc:
-        return [], f"Flipkart request error: {exc}"
+    html, status_msg, _ = _fetch_html_with_session(
+        search_url,
+        warmup_url="https://www.flipkart.com/",
+        max_retries=3,
+        check_captcha=False,
+    )
+    if not html:
+        return [], f"Flipkart status {status_msg}"
 
-    if resp.status_code != 200:
-        return [], f"Flipkart status {resp.status_code}"
-
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
     items: list[dict] = []
     seen_hrefs: set[str] = set()
 
@@ -439,6 +515,32 @@ def scrape_flipkart_search(query: str, fetch_limit: int = 15) -> tuple[list[dict
     return items, f"Flipkart parsed {len(items)} items"
 
 
+def _search_fallback_from_url(url: str, store_name: str, final_url: str) -> dict | None:
+    slug_query = _query_from_url_slug(url)
+    if len(slug_query) < 3:
+        return None
+
+    candidates, _ = (
+        scrape_amazon_search(slug_query, fetch_limit=5)
+        if store_name == "amazon"
+        else scrape_flipkart_search(slug_query, fetch_limit=5)
+    )
+    if not candidates:
+        return None
+
+    best = candidates[0]
+    return {
+        "title": best["title"],
+        "store": store_name,
+        "url": final_url,
+        "price": best["price"],
+        "mrp": best.get("mrp"),
+        "rating": best.get("rating", 4.2),
+        "reviews": best.get("reviews", 0),
+        "image_url": best.get("image_url"),
+    }
+
+
 def scrape_single_page(raw_url: str) -> dict:
     url = normalize_url(raw_url)
     lower_url = url.lower()
@@ -449,57 +551,38 @@ def scrape_single_page(raw_url: str) -> dict:
             detail="Unsupported URL. Please paste a valid Amazon or Flipkart product link.",
         )
 
-    referer = "https://www.flipkart.com/" if "flipkart" in lower_url else "https://www.amazon.in/"
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-IN,en;q=0.9",
-        "Referer": referer,
-        "Upgrade-Insecure-Requests": "1",
-    }
+    store_guess = "flipkart" if "flipkart" in lower_url else "amazon"
+    warmup_url = "https://www.flipkart.com/" if store_guess == "flipkart" else "https://www.amazon.in/"
 
-    response = None
-    for attempt in range(2):
-        try:
-            response = requests.get(
-                url,
-                headers=headers,
-                impersonate="chrome",
-                allow_redirects=True,
-                timeout=15,
+    html, status_msg, raw_final_url = _fetch_html_with_session(
+        url,
+        warmup_url=warmup_url,
+        max_retries=3,
+        check_captcha=(store_guess == "amazon"),
+    )
+    final_url = normalize_url(raw_final_url)
+
+    if not html:
+        fallback = _search_fallback_from_url(url, store_guess, final_url)
+        if fallback:
+            return fallback
+
+        if status_msg == "CAPTCHA":
+            raise HTTPException(
+                status_code=503,
+                detail="Amazon temporarily served a CAPTCHA check. Wait a moment and retry.",
             )
-        except Exception as exc:
-            if attempt == 1:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Network error while reaching store: {exc}",
-                )
-            time.sleep(1.5)
-            continue
-
-        if response.status_code == 200:
-            break
-        if response.status_code in (429, 503) and attempt == 0:
-            time.sleep(1.5)
-            continue
-        break
-
-    if response is None or response.status_code != 200:
-        code = response.status_code if response is not None else "No Response"
+        if status_msg in ("429", "503"):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Store blocked or failed to load page (HTTP {status_msg}). Try again in a few seconds.",
+            )
         raise HTTPException(
             status_code=502,
-            detail=f"Store blocked or failed to load page (HTTP {code}). Try again in a few seconds.",
+            detail=f"Store blocked or failed to load page ({status_msg}). Try again in a few seconds.",
         )
 
-    final_url = normalize_url(str(response.url))
-    html_lower = response.text.lower()
-
-    if "enter the characters you see below" in html_lower or "api-services-support@amazon.com" in html_lower:
-        raise HTTPException(
-            status_code=503,
-            detail="Amazon temporarily served a CAPTCHA check. Wait a moment and retry.",
-        )
-
-    soup = BeautifulSoup(response.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
 
     title = "Unknown Product"
     price = 0.0
@@ -633,6 +716,9 @@ def scrape_single_page(raw_url: str) -> dict:
                 image_url = img_el.get("src") or img_el.get("content")
 
     if price == 0.0 or title == "Unknown Product":
+        fallback = _search_fallback_from_url(url, store_name if store_name != "unknown" else store_guess, final_url)
+        if fallback:
+            return fallback
         raise HTTPException(
             status_code=422,
             detail=f"Loaded {store_name} page, but could not extract title/price. Make sure it is a direct product page.",
