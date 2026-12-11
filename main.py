@@ -21,7 +21,7 @@ PROXY_URL = os.getenv("PROXY_URL")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-app = FastAPI(title="Deal Finder API", version="4.1")
+app = FastAPI(title="Deal Finder API", version="4.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -49,6 +49,13 @@ CAPTCHA_MARKERS = (
 class ProductRequest(BaseModel):
     url: str
     user_id: str | None = "guest"
+    title: str | None = None
+    price: float | None = None
+    store: str | None = None
+    mrp: float | None = None
+    rating: float | None = None
+    reviews: int | None = None
+    image_url: str | None = None
 
 
 def _proxies() -> dict | None:
@@ -541,7 +548,23 @@ def _search_fallback_from_url(url: str, store_name: str, final_url: str) -> dict
     }
 
 
-def scrape_single_page(raw_url: str) -> dict:
+def _metadata_fallback(data: ProductRequest, store_guess: str, final_url: str) -> dict | None:
+    if data.title and len(data.title.strip()) > 2 and data.price and data.price > 0:
+        resolved_store = (data.store or store_guess or "amazon").lower()
+        return {
+            "title": data.title.strip(),
+            "store": resolved_store,
+            "url": final_url,
+            "price": float(data.price),
+            "mrp": data.mrp,
+            "rating": data.rating if data.rating is not None else 4.2,
+            "reviews": data.reviews if data.reviews is not None else 0,
+            "image_url": data.image_url,
+        }
+    return None
+
+
+def scrape_single_page(raw_url: str, fallback_req: ProductRequest | None = None) -> dict:
     url = normalize_url(raw_url)
     lower_url = url.lower()
 
@@ -551,7 +574,10 @@ def scrape_single_page(raw_url: str) -> dict:
             detail="Unsupported URL. Please paste a valid Amazon or Flipkart product link.",
         )
 
-    store_guess = "flipkart" if "flipkart" in lower_url else "amazon"
+    store_guess = (
+        (fallback_req.store.lower() if fallback_req and fallback_req.store else None)
+        or ("flipkart" if "flipkart" in lower_url else "amazon")
+    )
     warmup_url = "https://www.flipkart.com/" if store_guess == "flipkart" else "https://www.amazon.in/"
 
     html, status_msg, raw_final_url = _fetch_html_with_session(
@@ -566,6 +592,10 @@ def scrape_single_page(raw_url: str) -> dict:
         fallback = _search_fallback_from_url(url, store_guess, final_url)
         if fallback:
             return fallback
+        if fallback_req:
+            meta_fb = _metadata_fallback(fallback_req, store_guess, final_url)
+            if meta_fb:
+                return meta_fb
 
         if status_msg == "CAPTCHA":
             raise HTTPException(
@@ -592,12 +622,13 @@ def scrape_single_page(raw_url: str) -> dict:
     image_url = None
     store_name = "unknown"
 
-    if "amazon." in final_url.lower():
+    if "amazon." in final_url.lower() or "amzn.in" in final_url.lower() or store_guess == "amazon":
         store_name = "amazon"
         title_el = (
             soup.select_one("#productTitle")
             or soup.select_one("h1#title span")
             or soup.select_one("h1 span")
+            or soup.select_one("h1")
         )
         if title_el:
             title = title_el.get_text(strip=True)
@@ -624,7 +655,7 @@ def scrape_single_page(raw_url: str) -> dict:
 
         img_el = soup.select_one("#landingImage") or soup.select_one("#imgBlkFront")
         if img_el:
-            image_url = img_el.get("src")
+            image_url = img_el.get("src") or img_el.get("data-old-hires")
 
         rating_el = soup.select_one("span.a-icon-alt")
         if rating_el:
@@ -638,7 +669,7 @@ def scrape_single_page(raw_url: str) -> dict:
             if rev_text:
                 reviews = int(rev_text)
 
-    elif "flipkart.com" in final_url.lower():
+    elif "flipkart.com" in final_url.lower() or store_guess == "flipkart":
         store_name = "flipkart"
 
         for script in soup.select('script[type="application/ld+json"]'):
@@ -700,9 +731,9 @@ def scrape_single_page(raw_url: str) -> dict:
                 if price_text:
                     price = float(price_text)
             else:
-                for match in re.finditer(r"₹\s*([\d,]{3,9})", soup.get_text(" ", strip=True)):
+                for match in re.finditer(r"₹\s*([\d,]{2,9})", soup.get_text(" ", strip=True)):
                     val = float(match.group(1).replace(",", ""))
-                    if val >= 200:
+                    if val >= 50:
                         price = val
                         break
 
@@ -716,9 +747,15 @@ def scrape_single_page(raw_url: str) -> dict:
                 image_url = img_el.get("src") or img_el.get("content")
 
     if price == 0.0 or title == "Unknown Product":
-        fallback = _search_fallback_from_url(url, store_name if store_name != "unknown" else store_guess, final_url)
+        fallback = _search_fallback_from_url(
+            url, store_name if store_name != "unknown" else store_guess, final_url
+        )
         if fallback:
             return fallback
+        if fallback_req:
+            meta_fb = _metadata_fallback(fallback_req, store_guess, final_url)
+            if meta_fb:
+                return meta_fb
         raise HTTPException(
             status_code=422,
             detail=f"Loaded {store_name} page, but could not extract title/price. Make sure it is a direct product page.",
@@ -808,7 +845,7 @@ def upsert_listing_in_db(
 @app.post("/compare-url")
 def compare_product_url(data: ProductRequest):
     """Scrapes a pasted product URL and compares matching listings across Amazon & Flipkart without saving to DB."""
-    primary = scrape_single_page(data.url)
+    primary = scrape_single_page(data.url, fallback_req=data)
     compact_query = build_compact_search_query(primary["title"])
 
     amazon_candidates, amz_msg = scrape_amazon_search(compact_query, fetch_limit=12)
@@ -860,7 +897,7 @@ def compare_product_url(data: ProductRequest):
 @app.post("/track")
 def track_and_compare_url(data: ProductRequest):
     user_id = data.user_id or "guest"
-    primary = scrape_single_page(data.url)
+    primary = scrape_single_page(data.url, fallback_req=data)
     compact_query = build_compact_search_query(primary["title"])
 
     amazon_candidates, amz_msg = scrape_amazon_search(compact_query, fetch_limit=12)
